@@ -8,7 +8,7 @@ from PIL import Image
 import laspy
 from plyfile import PlyData
 
-from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog, QCheckBox
+from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog, QCheckBox, QComboBox
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtCore import Qt, Signal, Slot, QTimer
@@ -103,9 +103,10 @@ void main() {
 # ==========================================
 
 class PanoViewWidget(QOpenGLWidget):
-    def __init__(self, yaw_offset_deg=0.0, frameless=False):
+    def __init__(self, yaw_offset_deg=0.0, frameless=False, fixed_aspect_ratio=None):
         super().__init__()
         self.yaw_offset_deg = yaw_offset_deg
+        self.fixed_aspect_ratio = fixed_aspect_ratio  # None = window size, 1.0 = 1:1, 16/9 = 16:9
         if frameless:
             self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
             
@@ -158,7 +159,11 @@ class PanoViewWidget(QOpenGLWidget):
     def resizeGL(self, w, h):
         if self.ctx is None: return
         self.ctx.viewport = (0, 0, w, h)
-        if h > 0: self.aspect_ratio = w / h
+        if h > 0:
+            if self.fixed_aspect_ratio is not None:
+                self.aspect_ratio = self.fixed_aspect_ratio
+            else:
+                self.aspect_ratio = w / h
             
     def paintGL(self):
         if self.ctx is None: return
@@ -169,7 +174,8 @@ class PanoViewWidget(QOpenGLWidget):
         if self.render_mode == "points":
             if self.point_vao is None or self.point_count == 0:
                 return
-            self.ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
+            self.ctx.disable(moderngl.DEPTH_TEST)
+            self.ctx.enable(moderngl.BLEND)
             self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
             final_yaw = self.yaw_deg + self.yaw_offset_deg
             mvp = self._compute_mvp_matrix(self.pitch_deg, final_yaw, self.fov_deg)
@@ -267,10 +273,12 @@ class PanoViewWidget(QOpenGLWidget):
         model = np.array([
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, -2.5],
+            [0.0, 0.0, 1.0, -1.5],
             [0.0, 0.0, 0.0, 1.0]
         ], dtype='f4')
-        return proj @ (ry @ rx @ model)
+        # For proper orbiting: translate AFTER rotation so model rotates at origin
+        # then camera moves back to view it
+        return proj @ (model @ ry @ rx)
         
     def update_view(self, pitch, yaw, fov):
         self.pitch_deg = pitch
@@ -292,7 +300,10 @@ class MainWindow(QMainWindow):
         
         # Load Config
         self.config_path = "config.json"
-        self.config = {"yaw": 0.0, "pitch": 0.0, "fov": 90.0, "frameless": False, "last_media": None}
+        self.config = {
+            "yaw": 0.0, "pitch": 0.0, "fov": 90.0, "frameless": False, "last_media": None,
+            "num_screens": 3, "aspect_ratio_mode": "window"
+        }
         if os.path.exists(self.config_path):
             try:
                 with open(self.config_path, "r") as f:
@@ -302,6 +313,8 @@ class MainWindow(QMainWindow):
         self.pitch = self.config["pitch"]
         self.yaw = self.config["yaw"]
         self.fov = self.config["fov"]
+        self.num_screens = self.config.get("num_screens", 3)
+        self.aspect_ratio_mode = self.config.get("aspect_ratio_mode", "window")
         self.idle_time = 0.0
         
         self.dragging = False
@@ -311,6 +324,11 @@ class MainWindow(QMainWindow):
         self.image_w = 0
         self.image_h = 0
         self.scene_loaded = False
+        
+        # Point cloud data
+        self.point_positions = None
+        self.point_colors = None
+        self.point_sizes = None
         
         self.video_cap = None
         self.video_timer = QTimer(self)
@@ -324,13 +342,10 @@ class MainWindow(QMainWindow):
         
         # Create View Windows
         self.view_windows = []
+        self._create_view_windows()
+        
+        # Get frameless setting for UI
         is_frameless = self.config.get("frameless", False)
-        for i, offset in enumerate([-90.0, 0.0, 90.0]):
-            view = PanoViewWidget(yaw_offset_deg=offset, frameless=is_frameless)
-            view.setWindowTitle(["Left Wall View", "Front Wall View", "Right Wall View"][i])
-            view.resize(800, 800)
-            self.camera_updated.connect(view.update_view)
-            self.view_windows.append(view)
             
         # ==========================================
         # macOS-like UI Styling
@@ -382,10 +397,43 @@ class MainWindow(QMainWindow):
         self.frameless_cb.setCursor(Qt.PointingHandCursor)
         layout.addWidget(self.frameless_cb)
         
-        lbl_instruct = QLabel("Drag to rotate. Scroll to Zoom. Auto-pans when idle.")
+        # Screen and aspect ratio controls
+        controls_layout = QHBoxLayout()
+        controls_layout.setSpacing(15)
+        
+        lbl_screens = QLabel("Screens:")
+        self.screens_combo = QComboBox()
+        self.screens_combo.addItems(["2 Screens", "3 Screens"])
+        self.screens_combo.setCurrentIndex(0 if self.num_screens == 2 else 1)
+        self.screens_combo.setCursor(Qt.PointingHandCursor)
+        self.screens_combo.currentIndexChanged.connect(self._on_screens_changed)
+        controls_layout.addWidget(lbl_screens)
+        controls_layout.addWidget(self.screens_combo)
+        
+        controls_layout.addSpacing(20)
+        
+        lbl_aspect = QLabel("Aspect Ratio:")
+        self.aspect_combo = QComboBox()
+        self.aspect_combo.addItems(["Window", "1:1 Square", "16:9 Widescreen"])
+        self.aspect_combo.setCursor(Qt.PointingHandCursor)
+        aspect_index = {"window": 0, "1:1": 1, "16:9": 2}.get(self.aspect_ratio_mode, 0)
+        self.aspect_combo.setCurrentIndex(aspect_index)
+        self.aspect_combo.currentIndexChanged.connect(self._on_aspect_ratio_changed)
+        controls_layout.addWidget(lbl_aspect)
+        controls_layout.addWidget(self.aspect_combo)
+        controls_layout.addStretch()
+        
+        layout.addLayout(controls_layout)
+        
+        lbl_instruct = QLabel("Mouse: Drag to rotate, Scroll to zoom | Keyboard: Arrows=rotate, +/- =zoom, R=reset")
         lbl_instruct.setAlignment(Qt.AlignCenter)
         lbl_instruct.setStyleSheet("color: #7c7c80; font-size: 12px;")
         layout.addWidget(lbl_instruct)
+        
+        self.camera_status_lbl = QLabel("")
+        self.camera_status_lbl.setAlignment(Qt.AlignCenter)
+        self.camera_status_lbl.setStyleSheet("color: #7c7c80; font-size: 11px; font-family: monospace;")
+        layout.addWidget(self.camera_status_lbl)
         
         container = QWidget()
         container.setLayout(layout)
@@ -408,6 +456,77 @@ class MainWindow(QMainWindow):
 
     def reset_idle(self):
         self.idle_time = 0.0
+    
+    def update_camera_status(self):
+        """Update the camera status label with current rotation values"""
+        if self.scene_loaded:
+            self.camera_status_lbl.setText(
+                f"Pitch: {self.pitch:+.1f}° | Yaw: {self.yaw:.1f}° | FOV: {self.fov:.1f}°"
+            )
+        else:
+            self.camera_status_lbl.setText("")
+
+    def _create_view_windows(self):
+        """Create view windows based on num_screens and aspect_ratio_mode."""
+        # Close existing windows
+        for view in self.view_windows:
+            view.close()
+        self.view_windows = []
+        
+        is_frameless = self.config.get("frameless", False)
+        
+        # Get fixed aspect ratio value
+        if self.aspect_ratio_mode == "1:1":
+            fixed_aspect = 1.0
+        elif self.aspect_ratio_mode == "16:9":
+            fixed_aspect = 16.0 / 9.0
+        else:
+            fixed_aspect = None  # window size
+        
+        if self.num_screens == 2:
+            # Two screens: adjacent sides (0° and 90°)
+            offsets = [0.0, 90.0]
+            titles = ["Front View", "Right View"]
+        else:
+            # Three screens: standard triptych (-90°, 0°, 90°)
+            offsets = [-90.0, 0.0, 90.0]
+            titles = ["Left Wall View", "Front Wall View", "Right Wall View"]
+        
+        for i, (offset, title) in enumerate(zip(offsets, titles)):
+            view = PanoViewWidget(yaw_offset_deg=offset, frameless=is_frameless, fixed_aspect_ratio=fixed_aspect)
+            view.setWindowTitle(title)
+            view.resize(800, 800)
+            self.camera_updated.connect(view.update_view)
+            self.view_windows.append(view)
+    
+    def _on_screens_changed(self, index):
+        """Handle screen count change."""
+        self.num_screens = 2 if index == 0 else 3
+        self._create_view_windows()
+        if self.scene_loaded:
+            # Re-load current scene with new view windows
+            for view in self.view_windows:
+                if self.image_data is not None:
+                    view.set_texture_data(self.image_data, self.image_w, self.image_h)
+                elif self.point_positions is not None:
+                    view.set_point_data(self.point_positions, self.point_colors, self.point_sizes)
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+            self.position_windows()
+    
+    def _on_aspect_ratio_changed(self, index):
+        """Handle aspect ratio mode change."""
+        modes = ["window", "1:1", "16:9"]
+        self.aspect_ratio_mode = modes[index]
+        self._create_view_windows()
+        if self.scene_loaded:
+            # Re-load current scene with new view windows
+            for view in self.view_windows:
+                if self.image_data is not None:
+                    view.set_texture_data(self.image_data, self.image_w, self.image_h)
+                elif self.point_positions is not None:
+                    view.set_point_data(self.point_positions, self.point_colors, self.point_sizes)
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+            self.position_windows()
 
     def load_media_prompt(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -424,6 +543,11 @@ class MainWindow(QMainWindow):
         if self.video_cap:
             self.video_cap.release()
             self.video_cap = None
+        
+        # Clear point data when loading new media
+        self.point_positions = None
+        self.point_colors = None
+        self.point_sizes = None
             
         sm_status = " | SpaceMouse ✅" if self.sm_device else " | UI Idle Pan ✅"
         path_lower = str(path).lower()
@@ -444,10 +568,16 @@ class MainWindow(QMainWindow):
                 self.image_data = frame.tobytes()
                 self.image_path = path
                 self.scene_loaded = True
+                # Reset camera to forward view for panoramic video
+                self.pitch = 0.0
+                self.yaw = 0.0
+                self.fov = 90.0
                 self.info_lbl.setText(f"Loaded Video: {os.path.basename(path)} @ {fps}fps{sm_status}")
                 for view in self.view_windows:
                     view.set_texture_data(self.image_data, self.image_w, self.image_h)
                 self.position_windows()
+                self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+                self.update_camera_status()
                 self.video_timer.start(int(1000 / fps))
         elif path_lower.endswith(('.las', '.laz')):
             try:
@@ -471,38 +601,59 @@ class MainWindow(QMainWindow):
                 self.image_data = img.tobytes()
                 self.image_path = path
                 self.scene_loaded = True
+                # Reset camera to forward view for panoramic images
+                self.pitch = 0.0
+                self.yaw = 0.0
+                self.fov = 90.0
                 self.info_lbl.setText(f"Loaded Image: {os.path.basename(path)}{sm_status}")
                 for view in self.view_windows:
                     view.set_texture_data(self.image_data, self.image_w, self.image_h)
+                self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+                self.update_camera_status()
                 self.position_windows()
             except Exception as e:
                 self.info_lbl.setText(f"Error loading image: {str(e)}")
                 self.scene_loaded = False
-
-        self.camera_updated.emit(self.pitch, self.yaw, self.fov)
     
     def _apply_point_scene(self, points, colors, sizes, status_text):
+        # Point-based scenes can disappear if a previously saved yaw/pitch
+        # (from panoramic media) starts the camera pointed away from the cloud.
+        # Re-home the view when a new point scene is loaded.
+        self.pitch = 0.0
+        self.yaw = 0.0
+        self.fov = 90.0
         self.image_data = None
         self.image_w = 0
         self.image_h = 0
+        # Store point data for re-application when switching screens/aspect ratios
+        self.point_positions = points
+        self.point_colors = colors
+        self.point_sizes = sizes
         self.scene_loaded = True
         self.info_lbl.setText(status_text)
         for view in self.view_windows:
             view.set_point_data(points, colors, sizes)
+        self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        self.update_camera_status()
         self.position_windows()
     
     def _normalize_points(self, points):
-        points = points.astype('f4')
+        # Keep float64 precision for centering large coordinates (e.g., UTM/geographic)
+        # Converting to float32 too early causes precision loss with 6-7 digit coordinates
+        points = points.astype('f8')  # float64
         center = points.mean(axis=0)
         points = points - center
         max_extent = np.max(np.linalg.norm(points, axis=1))
         if max_extent > 0:
             points /= max_extent
+        # Now safe to convert to float32 for GPU rendering
+        points = points.astype('f4')
         return points
     
     def _load_las_laz(self, path):
         las = laspy.read(path)
-        points = np.column_stack((las.x, las.y, las.z)).astype('f4')
+        # Keep as float64 for normalization (conversion to f4 happens in _normalize_points)
+        points = np.column_stack((las.x, las.y, las.z))
         if points.size == 0:
             raise ValueError("File has no points.")
         points = self._normalize_points(points)
@@ -510,12 +661,18 @@ class MainWindow(QMainWindow):
         colors = np.ones((points.shape[0], 4), dtype='f4')
         if all(hasattr(las, attr) for attr in ('red', 'green', 'blue')):
             rgb = np.column_stack((las.red, las.green, las.blue)).astype('f4')
+            # LAS colors are commonly 16-bit; normalize robustly and boost contrast
+            # so low-intensity scans do not appear fully black.
             max_val = np.max(rgb)
-            if max_val > 0:
+            if max_val > 255.0:
+                rgb /= 65535.0
+            elif max_val > 0.0:
                 rgb /= max_val
-            colors[:, :3] = np.clip(rgb, 0.0, 1.0)
+            rgb = np.clip(rgb, 0.0, 1.0)
+            rgb = np.power(rgb, 0.6)
+            colors[:, :3] = np.clip(rgb * 0.9 + 0.1, 0.0, 1.0)
         
-        sizes = np.full((points.shape[0],), 2.0, dtype='f4')
+        sizes = np.full((points.shape[0],), 12.0, dtype='f4')
         self.image_path = path
         return points, colors, sizes
     
@@ -655,6 +812,7 @@ class MainWindow(QMainWindow):
             self.pitch = max(-85.0, min(85.0, self.pitch))
             self.yaw %= 360.0
             self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+            self.update_camera_status()
             
     def wheelEvent(self, event):
         self.reset_idle()
@@ -662,6 +820,50 @@ class MainWindow(QMainWindow):
         self.fov -= delta * 0.05
         self.fov = max(30.0, min(150.0, self.fov))
         self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        self.update_camera_status()
+    
+    def keyPressEvent(self, event):
+        if not self.scene_loaded:
+            return
+        
+        self.reset_idle()
+        key = event.key()
+        
+        # Arrow keys for rotation
+        rot_speed = 2.0  # degrees per key press
+        if key == Qt.Key_Left:
+            self.yaw -= rot_speed
+            self.yaw %= 360.0
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        elif key == Qt.Key_Right:
+            self.yaw += rot_speed
+            self.yaw %= 360.0
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        elif key == Qt.Key_Up:
+            self.pitch += rot_speed
+            self.pitch = max(-85.0, min(85.0, self.pitch))
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        elif key == Qt.Key_Down:
+            self.pitch -= rot_speed
+            self.pitch = max(-85.0, min(85.0, self.pitch))
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        # +/- for zoom
+        elif key in (Qt.Key_Plus, Qt.Key_Equal):
+            self.fov -= 5.0
+            self.fov = max(30.0, min(150.0, self.fov))
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        elif key == Qt.Key_Minus:
+            self.fov += 5.0
+            self.fov = max(30.0, min(150.0, self.fov))
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        # R to reset view
+        elif key == Qt.Key_R:
+            self.pitch = 0.0
+            self.yaw = 0.0
+            self.fov = 90.0
+            self.camera_updated.emit(self.pitch, self.yaw, self.fov)
+        
+        self.update_camera_status()
 
     def closeEvent(self, event):
         self.config["yaw"] = self.yaw
@@ -669,6 +871,8 @@ class MainWindow(QMainWindow):
         self.config["fov"] = self.fov
         self.config["frameless"] = self.frameless_cb.isChecked()
         self.config["last_media"] = self.image_path
+        self.config["num_screens"] = self.num_screens
+        self.config["aspect_ratio_mode"] = self.aspect_ratio_mode
         try:
             with open(self.config_path, "w") as f:
                 json.dump(self.config, f)
