@@ -8,7 +8,7 @@ from PIL import Image
 import laspy
 from plyfile import PlyData
 
-from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog, QCheckBox, QComboBox
+from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog, QCheckBox, QComboBox, QSlider
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtCore import Qt, Signal, Slot, QTimer
@@ -302,7 +302,7 @@ class MainWindow(QMainWindow):
         self.config_path = "config.json"
         self.config = {
             "yaw": 0.0, "pitch": 0.0, "fov": 90.0, "frameless": False, "last_media": None,
-            "num_screens": 3, "aspect_ratio_mode": "window"
+            "num_screens": 3, "aspect_ratio_mode": "window", "auto_rotate": True
         }
         if os.path.exists(self.config_path):
             try:
@@ -315,6 +315,7 @@ class MainWindow(QMainWindow):
         self.fov = self.config["fov"]
         self.num_screens = self.config.get("num_screens", 3)
         self.aspect_ratio_mode = self.config.get("aspect_ratio_mode", "window")
+        self.auto_rotate = self.config.get("auto_rotate", True)
         self.idle_time = 0.0
         
         self.dragging = False
@@ -333,6 +334,10 @@ class MainWindow(QMainWindow):
         self.video_cap = None
         self.video_timer = QTimer(self)
         self.video_timer.timeout.connect(self.process_video_frame)
+        self.video_total_frames = 0
+        self.video_frame_interval_ms = 33
+        self.video_slider_active = False
+        self.video_was_playing_before_seek = False
         
         self.sm_device = None
         self.init_spacemouse()
@@ -391,11 +396,29 @@ class MainWindow(QMainWindow):
         btn_load.setCursor(Qt.PointingHandCursor)
         btn_load.clicked.connect(self.load_media_prompt)
         layout.addWidget(btn_load)
+
+        self.video_seek_lbl = QLabel("Video Position")
+        self.video_seek_lbl.setAlignment(Qt.AlignCenter)
+        self.video_seek_lbl.setStyleSheet("color: #7c7c80; font-size: 12px;")
+        layout.addWidget(self.video_seek_lbl)
+
+        self.video_seek_slider = QSlider(Qt.Horizontal)
+        self.video_seek_slider.setRange(0, 0)
+        self.video_seek_slider.setEnabled(False)
+        self.video_seek_slider.sliderPressed.connect(self._on_video_slider_pressed)
+        self.video_seek_slider.sliderReleased.connect(self._on_video_slider_released)
+        layout.addWidget(self.video_seek_slider)
         
         self.frameless_cb = QCheckBox("Kiosk Mode (Frameless, auto-snaps to monitors on launch)")
         self.frameless_cb.setChecked(is_frameless)
         self.frameless_cb.setCursor(Qt.PointingHandCursor)
         layout.addWidget(self.frameless_cb)
+
+        self.auto_rotate_cb = QCheckBox("Auto-rotate when idle")
+        self.auto_rotate_cb.setChecked(self.auto_rotate)
+        self.auto_rotate_cb.setCursor(Qt.PointingHandCursor)
+        self.auto_rotate_cb.toggled.connect(self._on_auto_rotate_changed)
+        layout.addWidget(self.auto_rotate_cb)
         
         # Screen and aspect ratio controls
         controls_layout = QHBoxLayout()
@@ -486,11 +509,11 @@ class MainWindow(QMainWindow):
         if self.num_screens == 2:
             # Two screens: adjacent sides (0° and 90°)
             offsets = [0.0, 90.0]
-            titles = ["Front View", "Right View"]
+            titles = ["Front View", "Stage Right View"]
         else:
             # Three screens: standard triptych (-90°, 0°, 90°)
             offsets = [-90.0, 0.0, 90.0]
-            titles = ["Left Wall View", "Front Wall View", "Right Wall View"]
+            titles = ["Stage Left Wall View", "Front Wall View", "Stage Right Wall View"]
         
         for i, (offset, title) in enumerate(zip(offsets, titles)):
             view = PanoViewWidget(yaw_offset_deg=offset, frameless=is_frameless, fixed_aspect_ratio=fixed_aspect)
@@ -528,6 +551,62 @@ class MainWindow(QMainWindow):
             self.camera_updated.emit(self.pitch, self.yaw, self.fov)
             self.position_windows()
 
+    def _on_auto_rotate_changed(self, checked):
+        """Enable or disable idle auto-rotation."""
+        self.auto_rotate = checked
+        self.reset_idle()
+
+    def _set_video_seek_enabled(self, enabled, total_frames=0):
+        """Enable/disable the video seek bar and update its range."""
+        self.video_total_frames = max(0, int(total_frames))
+        self.video_seek_slider.setEnabled(enabled and self.video_total_frames > 1)
+        if self.video_total_frames > 1:
+            self.video_seek_slider.setRange(0, self.video_total_frames - 1)
+        else:
+            self.video_seek_slider.setRange(0, 0)
+        self.video_seek_slider.setValue(0)
+
+    def _seek_video_to_frame(self, frame_index):
+        """Seek to a specific frame and display it immediately."""
+        if not self.video_cap:
+            return
+        if self.video_total_frames <= 0:
+            target_frame = max(0, int(frame_index))
+        else:
+            target_frame = max(0, min(int(frame_index), self.video_total_frames - 1))
+
+        self.video_cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+        ret, frame = self.video_cap.read()
+        if not ret:
+            return
+
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        frame = cv2.flip(frame, 0)
+        self.image_data = frame.tobytes()
+        for view in self.view_windows:
+            view.update_texture_data(self.image_data)
+
+        self.video_seek_slider.blockSignals(True)
+        self.video_seek_slider.setValue(target_frame)
+        self.video_seek_slider.blockSignals(False)
+
+    def _on_video_slider_pressed(self):
+        if not self.video_cap:
+            return
+        self.video_slider_active = True
+        self.video_was_playing_before_seek = self.video_timer.isActive()
+        if self.video_was_playing_before_seek:
+            self.video_timer.stop()
+
+    def _on_video_slider_released(self):
+        if not self.video_cap:
+            return
+        target_frame = self.video_seek_slider.value()
+        self._seek_video_to_frame(target_frame)
+        self.video_slider_active = False
+        if self.video_was_playing_before_seek:
+            self.video_timer.start(self.video_frame_interval_ms)
+
     def load_media_prompt(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -543,6 +622,9 @@ class MainWindow(QMainWindow):
         if self.video_cap:
             self.video_cap.release()
             self.video_cap = None
+        self.video_slider_active = False
+        self.video_was_playing_before_seek = False
+        self._set_video_seek_enabled(False)
         
         # Clear point data when loading new media
         self.point_positions = None
@@ -559,8 +641,11 @@ class MainWindow(QMainWindow):
                 return
             self.image_w = int(self.video_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             self.image_h = int(self.video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            self.video_total_frames = int(self.video_cap.get(cv2.CAP_PROP_FRAME_COUNT))
             fps = self.video_cap.get(cv2.CAP_PROP_FPS)
             if fps <= 0: fps = 30
+            self.video_frame_interval_ms = max(1, int(1000 / fps))
+            self._set_video_seek_enabled(True, self.video_total_frames)
             ret, frame = self.video_cap.read()
             if ret:
                 frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -575,10 +660,13 @@ class MainWindow(QMainWindow):
                 self.info_lbl.setText(f"Loaded Video: {os.path.basename(path)} @ {fps}fps{sm_status}")
                 for view in self.view_windows:
                     view.set_texture_data(self.image_data, self.image_w, self.image_h)
+                self.video_seek_slider.blockSignals(True)
+                self.video_seek_slider.setValue(0)
+                self.video_seek_slider.blockSignals(False)
                 self.position_windows()
                 self.camera_updated.emit(self.pitch, self.yaw, self.fov)
                 self.update_camera_status()
-                self.video_timer.start(int(1000 / fps))
+                self.video_timer.start(self.video_frame_interval_ms)
         elif path_lower.endswith(('.las', '.laz')):
             try:
                 points, colors, sizes = self._load_las_laz(path)
@@ -760,6 +848,13 @@ class MainWindow(QMainWindow):
         for view in self.view_windows:
             view.update_texture_data(self.image_data)
 
+        if self.video_total_frames > 1 and not self.video_slider_active:
+            current_frame = int(self.video_cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
+            current_frame = max(0, min(current_frame, self.video_total_frames - 1))
+            self.video_seek_slider.blockSignals(True)
+            self.video_seek_slider.setValue(current_frame)
+            self.video_seek_slider.blockSignals(False)
+
     def init_spacemouse(self):
         try:
             import pyspacemouse
@@ -770,7 +865,7 @@ class MainWindow(QMainWindow):
     def poll_spacemouse(self):
         # Handle Idle panning globally
         self.idle_time += 16.0
-        if self.idle_time > 5000.0 and self.scene_loaded:
+        if self.auto_rotate and self.idle_time > 5000.0 and self.scene_loaded:
             self.yaw += 0.03
             self.yaw %= 360.0
             self.camera_updated.emit(self.pitch, self.yaw, self.fov)
@@ -873,6 +968,7 @@ class MainWindow(QMainWindow):
         self.config["last_media"] = self.image_path
         self.config["num_screens"] = self.num_screens
         self.config["aspect_ratio_mode"] = self.aspect_ratio_mode
+        self.config["auto_rotate"] = self.auto_rotate_cb.isChecked()
         try:
             with open(self.config_path, "w") as f:
                 json.dump(self.config, f)
