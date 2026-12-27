@@ -4,75 +4,135 @@
 
 # Triptych360 - 360 Media + 3D Video Wall Controller
 
-Triptych360 is a Python application built with PySide6 and ModernGL that takes a 360-degree equirectangular image/video or a 3D point-based model and projects it in real-time onto multiple windows for immersive viewing. Flexibly switch between 2-screen (Front & Right) or 3-screen (Left, Front & Right) configurations. The projection mapping is entirely GPU-accelerated using GLSL fragment shaders, making it highly performant and capable of decoding high-framerate videos smoothly.
+Triptych360 shows 360° photos, 360° videos and 3D scans across two or three walls.
+
+One control window drives everything. Each wall is its own window, and can fill its own monitor or projector.
 
 ## Features
-- **GPU-Accelerated**: Fast real-time Equirectangular to Rectilinear conversion.
-- **Flexible Display Modes**: Switch between 2-screen (Front & Right adjacent views) or 3-screen (Left, Front & Right triptych) configurations.
-- **Adjustable Aspect Ratios**: Choose between Window (dynamic), 1:1 Square, or 16:9 Widescreen projection formats.
-- **Video Playback**: Native support for auto-looping 360 videos (`.mp4`, `.mkv`, `.avi`, `.mov`) via OpenCV.
-- **3D Model Support**: Load LiDAR point clouds from `.las` / `.laz` and Gaussian splats from `.ply` / `.splat`.
-- **Multi-Window Display & Kiosk Mode**: Automatically opens multiple view windows. Check the "Kiosk Mode" box to make them frameless and smoothly lock onto your monitors. The projection math cleanly aligns edges for seamless multi-screen layouts.
-- **Interactive Unified Controller**: Use your mouse to rotate and zoom across all display outputs instantly.
-- **3Dconnexion SpaceMouse Support**: Move around your panoramas smoothly using native SpaceMouse integration.
-- **Auto-Panning Idle Animation**: If the system is left untouched for 5 seconds, it will automatically slowly pan around the scene to attract an audience.
-- **Config & State Saving**: The app will remember your last loaded video, rotation and zoom levels, window preferences, screen count, and aspect ratio mode on next launch.
+
+- **Walls that join**: the picture runs from wall to wall at any tilt and any zoom.
+- **360 video with sound**: play, pause, seek and loop. Hardware decoding is used where available.
+- **3D data**: LiDAR point clouds and Gaussian splats. View them from outside, or fly inside.
+- **Kiosk Mode**: fills your monitors straight away. You choose which wall goes where.
+- **Playlist**: shows a list of files in turn, for exhibitions.
+- **SpaceMouse support**: look around, and fly, with a 3Dconnexion SpaceMouse.
+- **Auto-rotate**: the view turns slowly after 5 seconds without input.
+- **Remembers your setup**: media, view, walls, monitors and playlist return on the next launch.
 
 ## Setup
 
-1. Create a Python virtual environment and activate it:
+You need **Python 3.12 or newer** and a graphics card with **OpenGL 3.3**. On a Mac, you need **macOS 14 or newer**.
+
+1. Create and activate a virtual environment:
    ```bash
    python -m venv venv
-   source venv/bin/activate  # On Windows, use `venv\Scripts\activate`
+   source venv/bin/activate  # On Windows: venv\Scripts\activate
    ```
-
-2. **System Dependencies (macOS for SpaceMouse):**
-   If you plan to use a 3Dconnexion SpaceMouse, ensure the HID library is installed globally on your machine:
+2. Install the packages:
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Only for a SpaceMouse on a Mac:
    ```bash
    brew install hidapi
    ```
 
-3. Install python dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+## Start
 
-## Supported File Types
-
-- **360 Media**
-  - Images: `.png`, `.jpg`, `.jpeg`
-  - Videos: `.mp4`, `.mkv`, `.avi`, `.mov`
-- **3D Data**
-  - LiDAR point clouds: `.las`, `.laz`
-  - Gaussian splats: `.ply`, `.splat`
-
-## Usage
-
-1. **Launch the application:**
-   ```bash
-   python triptych360.py
-   ```
-
-2. **Load Media:**
-   * A controller window will appear. Click **"Load Media / 3D Model"**.
-   * You can test with the provided `sample_equirectangular.jpg` or load any supported video/image/3D file (`.las`, `.laz`, `.ply`, `.splat`).
-   * Three new windows will open showing the Left, Front, and Right segments of the media.
-
-3. **Navigate & Control:**
-   * **Mouse**: Click and drag inside the main controller window to pitch and yaw around the scene. Use the **Scroll Wheel** to fine-tune the Zoom (Field of View).
-   * **SpaceMouse**: Twist or tilt the controller knob to smoothly pan and look around.
-   * **Idle**: Just let go! After 5 seconds, the view begins auto-panning automatically.
-   
-4. **Display Configuration:**
-   * **Screens**: Choose between 2-screen (Front & Right) or 3-screen (Left, Front & Right) mode to match your display setup.
-   * **Aspect Ratio**: Select Window (dynamic based on window size), 1:1 Square, or 16:9 Widescreen projection format.
-
-5. **Kiosk Mode & Saving State:**
-   * Check the **Kiosk Mode** checkbox to drop all window borders and auto-snap windows to multiple monitors. 
-   * When you close the app, all settings (media, position, zoom, screen count, aspect ratio, and kiosk preference) are saved to `config.json` and automatically restored on next launch.
-
-## Generating a Test Image
-If you want to generate a new calibrated test grid, you can run:
 ```bash
-python create_sample.py
+python triptych360.py
 ```
+
+Click **Load Media / 3D Model**. Try `sample_equirectangular.jpg` or `example360Photo.JPG` first.
+
+## File types
+
+| Kind | Types |
+| --- | --- |
+| Images | `.png` `.jpg` `.jpeg` |
+| Videos | `.mp4` `.mkv` `.avi` `.mov` |
+| LiDAR point clouds | `.las` `.laz` |
+| Gaussian splats | `.ply` `.splat` |
+| Other point clouds | `.ply` |
+
+## Controls
+
+These work in the control window and in every wall window.
+
+| Action | Control |
+| --- | --- |
+| Look around | Drag the mouse, or arrow keys |
+| Zoom | Scroll, or `+` and `-` |
+| Reset the view | `R` |
+| Play or pause | `Space` |
+| Next or previous in the playlist | `Page Down` / `Page Up` |
+| Fly (3D data, **Fly inside**) | `W` `A` `S` `D`, `Q` down, `E` up, `Shift` faster |
+| Leave Kiosk Mode | `Esc` |
+
+## Walls
+
+**Left and right use stage directions.** They are named for someone standing on stage and facing the audience.
+
+- **Stage Left** is on the **audience's right**. It shows the right side of the photo.
+- **Stage Right** is on the **audience's left**. It shows the left side of the photo.
+- With two screens, you get Front and Stage Right.
+
+**Settings on the Walls tab:**
+
+- **Angle between walls**: how far you turn from one wall to face the next. Use 90° for a square room.
+- **Keep walls joined when zooming**: leave this on for a continuous picture. The view is true to life when the zoom equals the wall angle. Press `R` to return to it.
+- **Picture shape**: 1:1 and 16:9 add black bars instead of stretching the picture.
+
+## Kiosk Mode
+
+1. Click **Identify Monitors** to see each monitor's number.
+2. Choose a monitor for each wall, or leave it on **Automatic**.
+3. Tick **Kiosk Mode**.
+
+Automatic keeps the control window's monitor free when there is one to spare. Press `Esc` to leave.
+
+## 3D data
+
+- **View**: *Around the model* shows a different side on each wall. *Fly inside* surrounds you with the scan.
+- **Point colour**: use the file's own colours, height or intensity. Files without colour use height.
+- **Which way is up**: change this if the model lies on its side or is upside down.
+- Very large files are thinned to 10 million points or 5 million splats. The control window tells you when this happens.
+
+## Playlist
+
+Images and 3D data stay up for the time you set. Videos play once, all the way through. Files that cannot be opened are skipped.
+
+If **Play the list** is ticked when you close the app, the playlist starts by itself next time.
+
+## Saved settings
+
+Settings are kept in your own user folder, not in this one:
+
+- **Mac**: `~/Library/Application Support/Triptych360/config.json`
+- **Windows**: `%APPDATA%\Triptych360\config.json`
+- **Linux**: `~/.local/share/Triptych360/config.json`
+
+If you have a `config.json` here from an older version, it is read once and carried over.
+
+## For developers
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests open real windows, so they need a display. On a Linux server, use `xvfb-run python -m pytest`.
+
+| File | Job |
+| --- | --- |
+| `triptych/camera.py` | Wall and camera geometry |
+| `triptych/loaders.py` | Reads images, LiDAR and splats |
+| `triptych/gpu.py` | One shared copy of the scene for all walls |
+| `triptych/shaders.py` | Drawing code for the graphics card |
+| `triptych/viewer.py` | One wall window |
+| `triptych/video.py` | Video and sound |
+| `triptych/controller.py` | The control window |
+| `triptych/monitors.py` | Matches walls to monitors |
+| `triptych/settings.py` | Loads and saves settings |
+
+`python create_sample.py` makes a new test grid. `python tools/check_spacemouse.py` prints live SpaceMouse values.
