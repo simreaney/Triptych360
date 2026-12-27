@@ -1,8 +1,11 @@
-PySide6
-moderngl
-numpy
-Pillow
-opencv-python
-pyspacemouse
-laspy[lazrs]
-plyfile
+# Tested together. Needs Python 3.12 or newer, and macOS 14 or newer on a Mac.
+PySide6==6.12.1
+moderngl==5.13.0; sys_platform != 'darwin' or platform_machine != 'x86_64'
+# The newest version with a ready-made build for Intel Macs
+moderngl==5.12.0; sys_platform == 'darwin' and platform_machine == 'x86_64'
+numpy==2.5.5
+Pillow==13.0.0
+pyspacemouse==2.2.0
+laspy==2.7.0
+lazrs==0.8.2
+plyfile==1.1.5
